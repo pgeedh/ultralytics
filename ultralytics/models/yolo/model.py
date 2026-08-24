@@ -135,6 +135,12 @@ class YOLO(Model):
                 "validator": yolo.semantic.SemanticSegmentationValidator,
                 "predictor": yolo.semantic.SemanticSegmentationPredictor,
             },
+            "action": {
+                "model": DetectionModel,
+                "trainer": yolo.action.ActionTrainer,
+                "validator": yolo.action.ActionValidator,
+                "predictor": yolo.action.ActionPredictor,
+            },
         }
 
 
