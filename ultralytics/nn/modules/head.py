@@ -17,9 +17,10 @@ from ultralytics.utils.torch_utils import TORCH_1_11, fuse_conv_and_bn, smart_in
 from .block import DFL, SAVPE, BNContrastiveHead, ContrastiveHead, Proto, Proto26, RealNVP, Residual, SwiGLUFFN
 from .conv import Conv, DWConv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
-from .utils import bias_init_with_prob, linear_init
+from ultralytics.models.yolo.action.flow_head import ActionFlowHead
 
 __all__ = (
+    "ActionFlowHead",
     "OBB",
     "Classify",
     "Depth",

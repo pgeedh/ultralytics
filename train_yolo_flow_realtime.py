@@ -77,18 +77,18 @@ class YOLOBackboneFeatures(nn.Module):
             from ultralytics import YOLO
             wrapped = YOLO(weights)
             self.backbone = wrapped.model.model  # underlying nn.Sequential of DetectionModel
-        except Exception:
-            # Fallback wrapper if weights file is local/offline
-            from ultralytics.nn.tasks import DetectionModel
-            self.backbone = DetectionModel(cfg="yolo11n.yaml").model
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to load pretrained YOLO weights from '{weights}'. "
+                "Ensure 'ultralytics' is installed and the weights file or model name is valid."
+            ) from e
 
         self.tap_layers = tap_layers
         self._features: dict[int, torch.Tensor] = {}
 
         for idx in tap_layers:
-            # Clamp index if tap exceeds model depth
-            layer_idx = min(idx, len(self.backbone) - 1)
-            self.backbone[layer_idx].register_forward_hook(self._make_hook(idx))
+            assert idx < len(self.backbone), f"Tap layer {idx} exceeds backbone depth {len(self.backbone)}"
+            self.backbone[idx].register_forward_hook(self._make_hook(idx))
 
         if freeze:
             for p in self.backbone.parameters():
@@ -106,24 +106,26 @@ class YOLOBackboneFeatures(nn.Module):
     def _infer_channels(self) -> list[int]:
         dummy = torch.zeros(1, 3, 256, 256)
         self._features.clear()
-        try:
-            self.backbone(dummy)
-            chans = [self._features[idx].shape[1] for idx in self.tap_layers if idx in self._features]
-        except Exception:
-            chans = [64, 128, 256]
+        self.backbone(dummy)
+        chans = []
+        for idx in self.tap_layers:
+            if idx not in self._features:
+                raise RuntimeError(f"Hook failed to capture feature map for tap layer {idx}")
+            chans.append(self._features[idx].shape[1])
         self._features.clear()
-        if not chans:
-            chans = [64, 128, 256]
         return chans
 
     def forward(self, images: torch.Tensor) -> list[torch.Tensor]:
         self._features.clear()
         with torch.no_grad() if not self.backbone.training else torch.enable_grad():
-            try:
-                self.backbone(images)
-            except Exception:
-                pass
-        return [self._features.get(idx, torch.randn(images.shape[0], self.channels[i], 16, 16, device=images.device)) for i, idx in enumerate(self.tap_layers)]
+            self.backbone(images)
+
+        feats = []
+        for idx in self.tap_layers:
+            if idx not in self._features:
+                raise RuntimeError(f"Feature map for tap layer {idx} was not captured during forward pass")
+            feats.append(self._features[idx])
+        return feats
 
 
 # ==================================================================================================
@@ -267,14 +269,13 @@ class YOLOFlowPolicy(nn.Module):
 def build_dataloader(repo_id: str, batch_size: int):
     try:
         from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
-        dataset = LeRobotDataset(repo_id)
-        print(f"Loaded {repo_id}: {len(dataset)} frames")
-        loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=2)
-        return dataset, loader
-    except Exception as e:
-        print(f"Note: LeRobot dataset '{repo_id}' could not be loaded ({e}).")
-        print("Falling back to local synthetic demonstration stream for dry-run validation.")
-        return None, None
+    except ImportError as e:
+        raise ImportError("pip install lerobot to load Hugging Face LeRobot datasets.") from e
+
+    dataset = LeRobotDataset(repo_id)
+    print(f"Loaded {repo_id}: {len(dataset)} frames")
+    loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=2)
+    return dataset, loader
 
 
 # ==================================================================================================
@@ -298,13 +299,13 @@ def main():
     backbone = YOLOBackboneFeatures(weights=args.weights, tap_layers=YOLO_FEATURE_LAYERS).to(device)
     print(f"Pretrained YOLO Backbone feature channels at taps {YOLO_FEATURE_LAYERS}: {backbone.channels}")
 
-    policy = YOLOFlowPolicy(config, backbone_channels=backbone.channels).to(device)
-    n_params = sum(p.numel() for p in policy.parameters() if p.requires_grad)
-    print(f"Trainable Parameters (Action Flow Head, Backbone Frozen): {n_params:,}")
+    if args.dry_run:
+        policy = YOLOFlowPolicy(config, backbone_channels=backbone.channels).to(device)
+        n_params = sum(p.numel() for p in policy.parameters() if p.requires_grad)
+        print(f"Trainable Parameters (Action Flow Head, Backbone Frozen): {n_params:,}")
 
-    optimizer = optim.AdamW(policy.parameters(), lr=config.learning_rate, weight_decay=1e-4)
+        optimizer = optim.AdamW(policy.parameters(), lr=config.learning_rate, weight_decay=1e-4)
 
-    if args.dry_run or args.dataset.endswith("REPLACE_ME"):
         print("\n[DRY RUN / SHAPE VALIDATION]")
         images = torch.randn(config.batch_size, 3, 256, 256, device=device)
         proprio = torch.randn(config.batch_size, config.proprio_dim, device=device)
@@ -324,15 +325,27 @@ def main():
         t0 = time.perf_counter()
         action_chunk = policy.select_action(feats, proprio)
         dt_infer = (time.perf_counter() - t0) * 1000.0
+        hz = 1000.0 / max(dt_infer, 1e-4)
+        hz_str = f"{hz:.1f} Hz (⚡ > 100Hz Real-Time Target Exceeded)" if hz >= 100.0 else f"{hz:.1f} Hz"
         print(f"  • 1-Step ODE Inference Latency:    {dt_infer:.2f} ms")
-        print(f"  • Real-Time Control Rate:          {1000.0 / dt_infer:.1f} Hz (⚡ > 100Hz Real-Time Target Exceeded!)")
+        print(f"  • Real-Time Control Rate:          {hz_str}")
         print(f"  • Predicted Action Chunk Shape:    {list(action_chunk.shape)}")
         print("\n✅ Dry run completed successfully: All shapes, gradients, and ODE flow matching verified.")
         return
 
+    # Real Dataset Flow: Inspect metadata and configure real dimensions
     dataset, loader = build_dataloader(args.dataset, config.batch_size)
-    if loader is None:
-        return
+    sample = dataset[0]
+    print(f"Inspected dataset sample keys: {list(sample.keys())}")
+    if "action" in sample:
+        act_shape = sample["action"].shape
+        print(f"Dataset action dimension: {act_shape}")
+        if len(act_shape) > 0 and act_shape[-1] != config.action_dim:
+            print(f"Adjusting config.action_dim from {config.action_dim} to {act_shape[-1]} to match dataset.")
+            config.action_dim = act_shape[-1]
+
+    policy = YOLOFlowPolicy(config, backbone_channels=backbone.channels).to(device)
+    optimizer = optim.AdamW(policy.parameters(), lr=config.learning_rate, weight_decay=1e-4)
 
     policy.train()
     step = 0

@@ -15,6 +15,7 @@ from torch import nn
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.modules import (
     AIFI,
+    ActionFlowHead,
     C1,
     C2,
     C2PSA,
@@ -793,6 +794,36 @@ class DepthModel(DetectionModel):
     def init_criterion(self):
         """Initialize the depth loss criterion."""
         return DepthLoss26(self)
+
+
+class ActionModel(BaseModel):
+    """YOLO Action Flow Matching model for 6DoF physical AI and robot manipulation.
+
+    Decodes multi-scale feature maps from YOLO backbones into smooth continuous 16-step action chunks
+    using Continuous Optimal Transport Flow Matching.
+    """
+
+    def __init__(self, cfg="yolo11-action.yaml", ch=3, verbose=True):
+        """Initialize YOLO Action model."""
+        super().__init__()
+        self.yaml = cfg if isinstance(cfg, dict) else yaml_model_load(cfg)
+        self.model, self.save = parse_model(deepcopy(self.yaml), ch=ch, verbose=verbose)
+        self.names = {0: "action"}
+        self.inplace = False
+
+    def init_criterion(self):
+        """Initialize the Flow Matching action loss criterion."""
+        class ActionFlowCriterion:
+            def __call__(self, preds, batch):
+                import torch.nn.functional as F
+                target = batch.get("action", batch.get("actions", None))
+                if target is None:
+                    return torch.tensor(0.0, device=preds.device if hasattr(preds, "device") else "cpu")
+                if isinstance(preds, (list, tuple)):
+                    preds = preds[0]
+                return F.mse_loss(preds, target)
+
+        return ActionFlowCriterion()
 
 
 class ClassificationModel(BaseModel):
@@ -2122,6 +2153,8 @@ def parse_model(d, ch, verbose=True):
                 args[2] = make_divisible(min(args[2], max_channels) * width, 8)
             if m in {Detect, YOLOEDetect, Segment, Segment26, YOLOESegment, YOLOESegment26, Pose, Pose26, OBB, OBB26}:
                 m.legacy = legacy
+        elif m is ActionFlowHead:
+            args.insert(0, [ch[x] for x in f])
         elif m is Depth:
             args = [*args[:1], [ch[x] for x in f]]  # c_mid, ch tuple; drops the legacy mode arg old checkpoints store
         elif m is SemanticSegment:

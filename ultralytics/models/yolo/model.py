@@ -15,6 +15,7 @@ from ultralytics.models import yolo
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.backends.base import BaseBackend
 from ultralytics.nn.tasks import (
+    ActionModel,
     ClassificationModel,
     DepthModel,
     DetectionModel,
@@ -136,7 +137,7 @@ class YOLO(Model):
                 "predictor": yolo.semantic.SemanticSegmentationPredictor,
             },
             "action": {
-                "model": DetectionModel,
+                "model": ActionModel,
                 "trainer": yolo.action.ActionTrainer,
                 "validator": yolo.action.ActionValidator,
                 "predictor": yolo.action.ActionPredictor,
