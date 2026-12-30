@@ -213,8 +213,7 @@ class LoadStreams:
                     n -= 1  # retry this sample without advancing the tracker clock or skipping frames on reopen
                     self.retries[i] += 1
                     LOGGER.warning(f"Stream {i} unresponsive, reconnecting (attempt {self.retries[i]})")
-                    if self.retries[i] > 1:
-                        time.sleep(1)  # space attempts even when the stream reopens but has no frames yet
+                    time.sleep(min(self.retries[i] - 1, 5))  # first attempt at once, then wait longer each time
                     if self.running:  # close() may have been called during the pause
                         cap.open(stream)
                     continue
